@@ -7,7 +7,7 @@ import java.nio.ByteBuffer;
 public class Receiver {
 
     static final int PKT_SIZE    = 1450;
-    static final int HEADER_SIZE = 12;  
+    static final int HEADER_SIZE = 13;  // connectionId(4) + fileSize(4) + packetNum(4) + needsAck(1)
     static final int TOTAL_SIZE  = HEADER_SIZE + PKT_SIZE;
     static final int ACK_SIZE    = 8;
 
@@ -31,10 +31,10 @@ public class Receiver {
             byte[]     ackBuf     = new byte[ACK_SIZE];
             ByteBuffer ackByteBuf = ByteBuffer.wrap(ackBuf);
 
-            int connectionId   = -1;  // locked in from the first packet we accept
+            int connectionId   = -1; // locked in from the first packet we accept
             int fileSize       = -1;
             int bytesReceived  = 0;
-            int lastGoodPacket = -1;  // -1 so the first expected packet number is 0
+            int lastGoodPacket = -1; // -1 so the first expected packet number is 0
             int packetCount    = 0;
 
             while (true) {
@@ -46,6 +46,7 @@ public class Receiver {
                 int incomingConnectionId = pktByteBuf.getInt();
                 int incomingFileSize     = pktByteBuf.getInt();
                 int incomingPacketNum    = pktByteBuf.getInt();
+                int needsAck             = pktByteBuf.get() & 0xFF; // & 0xFF converts signed byte to unsigned int
 
                 // subtract header to find how many bytes of file data are in this packet
                 int dataBytesInPacket = incomingPacket.getLength() - HEADER_SIZE;
@@ -55,6 +56,7 @@ public class Receiver {
                 System.out.println("  File size     : " + incomingFileSize + " bytes");
                 System.out.println("  Packet #      : " + incomingPacketNum);
                 System.out.println("  Data bytes    : " + dataBytesInPacket);
+                System.out.println("  Needs ACK     : " + (needsAck == 1 ? "yes" : "no"));
 
                 // lock in connectionId and fileSize from the very first valid packet
                 if (connectionId == -1) {
@@ -80,23 +82,31 @@ public class Receiver {
                     packetCount++;
                     System.out.println("  Written to file. Total bytes received: "
                             + bytesReceived + " / " + fileSize);
+                } else if (incomingPacketNum <= lastGoodPacket) {
+                    // old/repeat packet: Sender is retransmitting, don't write but still ACK
+                    System.out.println("  *** OLD packet (already have up to #" + lastGoodPacket + "). Skipping write. ***");
                 } else {
                     // out-of-order: drop the packet, ACK will tell Sender the last good one
                     System.out.println("  *** OUT OF ORDER — expected #" + expectedPacketNum
                             + " but got #" + incomingPacketNum + ". Dropping. ***");
+                    continue; // don't ACK future packets — Sender will timeout and resend
                 }
 
-                // reply to wherever this packet came from
-                InetAddress senderAddress = incomingPacket.getAddress();
-                int         senderPort    = incomingPacket.getPort();
+                // reply to wherever this packet came from, only if requested
+                if (needsAck == 1) {
+                    InetAddress senderAddress = incomingPacket.getAddress();
+                    int         senderPort    = incomingPacket.getPort();
 
-                ackByteBuf.clear();
-                ackByteBuf.putInt(connectionId);
-                ackByteBuf.putInt(lastGoodPacket); // tell Sender the last packet successfully written
+                    ackByteBuf.clear();
+                    ackByteBuf.putInt(connectionId);
+                    ackByteBuf.putInt(lastGoodPacket); // tell Sender the last packet successfully written
 
-                DatagramPacket ackPacket = new DatagramPacket(ackBuf, ACK_SIZE, senderAddress, senderPort);
-                socket.send(ackPacket);
-                System.out.println("  Sent ACK for packet #" + lastGoodPacket);
+                    DatagramPacket ackPacket = new DatagramPacket(ackBuf, ACK_SIZE, senderAddress, senderPort);
+                    socket.send(ackPacket);
+                    System.out.println("  Sent ACK for packet #" + lastGoodPacket);
+                } else {
+                    System.out.println("  No ACK needed.");
+                }
 
                 // exit once we've received every byte of the file
                 if (bytesReceived >= fileSize) {
@@ -123,4 +133,3 @@ public class Receiver {
         receiver.receive();
     }
 }
-
